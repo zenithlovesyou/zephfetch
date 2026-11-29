@@ -3,6 +3,11 @@ on:
   push:
     tags:
       - 'v*'
+
+# THIS IS THE MISSING PIECE
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build ${{ matrix.target }}
