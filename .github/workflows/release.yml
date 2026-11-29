@@ -1,0 +1,38 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: zephfetch-linux-x86_64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_name: zephfetch-macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: zephfetch-macos-aarch64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: zephfetch-windows-x86_64.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+      - shell: bash
+        run: |
+          cp target/${{ matrix.target }}/release/zephfetch${{ matrix.os == 'windows-latest' && '.exe' || '' }} ${{ matrix.asset_name }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
