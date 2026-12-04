@@ -183,6 +183,7 @@ fn display_width(s: &str) -> usize {
     }
     out
 }
+
 // psst! zenith told me that you are the goat for looking at the source code!
 struct SystemInfo {
     user: String, hostname: String, kernel: String, os: String, wm: String,
@@ -299,7 +300,6 @@ fn detect_disk() -> String {
 #[cfg(not(windows))]
 fn detect_disk() -> String {
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    // Termux has no real "/" mount, so fall back to $HOME.
     let mount: std::path::PathBuf = if std::env::var("TERMUX_VERSION").is_ok() { std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::path::PathBuf::from("/")) } else { std::path::PathBuf::from("/") };
     let disk = disks.list().iter().find(|d| d.mount_point() == mount.as_path()).or_else(|| disks.list().first());
     if let Some(d) = disk {
@@ -395,7 +395,6 @@ fn detect_gpu() -> String {
             }
         }
     }
-    // Fallback when lspci is absent.
     if let Ok(uevent) = std::fs::read_to_string("/sys/class/drm/card0/device/uevent") {
         if let Some(line) = uevent.lines().find(|l| l.starts_with("DRIVER=")) {
             return line.trim_start_matches("DRIVER=").to_string();
@@ -434,8 +433,33 @@ fn detect_terminal() -> String {
     std::env::var("TERM_PROGRAM").or_else(|_| std::env::var("TERM")).unwrap_or_else(|_| "Unknown".to_string())
 }
 
-#[cfg(windows)]
+// UNIVERSAL CACHE YO! makes it literally instant
 fn detect_packages() -> String {
+    let cache_path = std::env::temp_dir().join("zephfetch_packages.cache");
+    
+    // Check if cache exists and is less than 24 hours old
+    if let Ok(metadata) = std::fs::metadata(&cache_path) {
+        if let Ok(modified) = metadata.modified() {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(modified) {
+                if age.as_secs() < 86400 { // 24 hours
+                    if let Ok(cached) = std::fs::read_to_string(&cache_path) {
+                        if !cached.trim().is_empty() {
+                            return cached; // INSTANT
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    // If cache is stale or missing, do the slow count
+    let result = detect_packages_raw();
+    let _ = std::fs::write(&cache_path, &result);
+    result
+}
+
+#[cfg(windows)]
+fn detect_packages_raw() -> String {
     let mut total = 0;
     let paths = [
         (HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"),
@@ -457,7 +481,7 @@ fn detect_packages() -> String {
 }
 
 #[cfg(unix)]
-fn detect_packages() -> String {
+fn detect_packages_raw() -> String {
     let mut total: u64 = 0;
     let mut managers: Vec<String> = Vec::new();
     let mut add = |name: &str, count: Option<u64>| { 
@@ -525,7 +549,7 @@ fn is_animated(path: &str) -> bool {
     matches!(ext.as_str(), "gif" | "webp" | "apng" | "avif" | "jxl")
 }
 
-// self update yo!
+// self update yo! (fixed the windows lock error too)
 const DEFAULT_RELEASE_BASE: &str = "https://github.com/zenithlovesyou/zephfetch/releases/latest/download";
 
 fn release_asset_name() -> String {
@@ -536,7 +560,13 @@ fn release_asset_name() -> String {
 }
 
 fn curl_get(url: &str, dest: &std::path::Path) -> bool {
-    Command::new("curl").args(["-fsSL", url, "-o"]).arg(dest).status().map(|s| s.success()).unwrap_or(false)
+    Command::new("curl")
+        .args(["-fsSL", url, "-o"])
+        .arg(dest)
+        .stderr(Stdio::null()) // hides the 404 error for missing sums
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn lookup_sum(sums_file: &std::path::Path, asset: &str) -> Option<String> {
@@ -590,7 +620,24 @@ fn self_update() -> bool {
     let backup = exe.with_extension("bak");
     let _ = std::fs::copy(&exe, &backup);
 
-    match std::fs::copy(&tmp, &exe) {
+    #[cfg(windows)]
+    let copy_result = {
+        let old_exe = exe.with_extension("old.exe");
+        let _ = std::fs::remove_file(&old_exe);
+        match std::fs::rename(&exe, &old_exe) {
+            Ok(_) => {
+                let res = std::fs::copy(&tmp, &exe);
+                let _ = std::fs::remove_file(&old_exe);
+                res
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    #[cfg(not(windows))]
+    let copy_result = std::fs::copy(&tmp, &exe);
+
+    match copy_result {
         Ok(_) => {
             #[cfg(unix)]
             {
@@ -605,7 +652,8 @@ fn self_update() -> bool {
         }
         Err(e) => {
             eprintln!("{RED}Update failed ({e}), restoring backup...{RESET}");
-            let _ = std::fs::rename(&backup, &exe); let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::rename(&exe.with_extension("old.exe"), &exe);
+            let _ = std::fs::remove_file(&tmp);
             false
         }
     }
@@ -753,6 +801,7 @@ fn print_usage() {
     println!("\nOptions:");
     println!("  --image PATH       Display custom image or animated GIF");
     println!("  --update, -u       Update zephfetch to latest GitHub release");
+    println!("  --refresh, -r      Clear the package cache and force a recount");
     println!("  --theme NAME, -t   Set theme (thm1-thm10)");
     println!("  --thm1..--thm10    Quick theme switch");
     println!("  -mi, --more-info   Show extended system info");
@@ -775,6 +824,12 @@ fn parse_args() -> (Option<String>, String, bool, bool) {
             }
             "--update" | "-u" => {
                 exit(if self_update() { 0 } else { 1 });
+            }
+            "--refresh" | "-r" => {
+                let cache_path = std::env::temp_dir().join("zephfetch_packages.cache");
+                let _ = std::fs::remove_file(cache_path);
+                println!("{GREEN}Package cache cleared! Next run will recalculate.{RESET}");
+                exit(0);
             }
             "--theme" | "-t" => {
                 if let Some(val) = it.next() { theme = val; }
